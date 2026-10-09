@@ -1,0 +1,109 @@
+# OpenBSD build, package and smoke test on the cloud runner fleet (KPS-14).
+# Each job gets a fresh VM that is deleted afterwards, so the three steps run
+# in one job: Scaleway bills a VM by the started hour.
+
+variables:
+  BINARY_NAME: juicefs
+
+# Branch pipelines and protected tags. An unprotected tag (e.g. pre-sync/*)
+# must not start one.
+workflow:
+  rules:
+    - if: $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED != "true"
+      when: never
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: never
+    - when: always
+
+default:
+  # A manager that dies or is stopped (Spot interruption) mid-job fails the
+  # job as runner_system_failure or runner_interrupted.
+  retry:
+    max: 2
+    when: [runner_system_failure, runner_interrupted]
+
+.openbsd:
+  script:
+    # The doas rule on the build image names the fixed project directory.
+    - echo "runner user $(id -un), CI_PROJECT_DIR=${CI_PROJECT_DIR}"
+    # Build: stop early if the image's Go is older than go.mod requires
+    - sh hack/openbsd_check_go.sh
+    - go version
+    # Download dependencies and patch go-fuse/godaemon for OpenBSD
+    - env GOTOOLCHAIN=local GONOSUMCHECK='*' GOFLAGS='-mod=mod' go mod download
+    - sh hack/openbsd_patch_deps.sh
+    # CGO is required for cgofuse/libfuse. OpenBSD keeps fuse.h in /usr/include/fuse.
+    - env CGO_ENABLED=1 CGO_CFLAGS='-g -O2 -I/usr/include/fuse' GOTOOLCHAIN=local GONOSUMCHECK='*' GOFLAGS='-mod=mod -buildvcs=false' go build -ldflags="-s -w" -o ${BINARY_NAME} .
+    - ./${BINARY_NAME} version
+    # Package
+    - sh deploy/openbsd/build_pkg.sh
+    # Smoke test: without root the script must refuse and change nothing
+    - if sh hack/openbsd_smoke_test.sh; then echo "smoke test must refuse to run without root"; exit 1; fi
+    # A run that dies as if the builder lost power must not block the next one
+    - touch .smoke-simulate-crash
+    - if doas /bin/sh "${CI_PROJECT_DIR}/hack/openbsd_smoke_test.sh"; then echo "the simulated crash run must not succeed"; exit 1; fi
+    - rm -f .smoke-simulate-crash
+    - doas /bin/sh "${CI_PROJECT_DIR}/hack/openbsd_smoke_test.sh"
+  artifacts:
+    paths:
+      - juicefs-*.tgz
+    expire_in: 1 week
+
+openbsd-7.9-amd64:
+  extends: .openbsd
+  tags: [openbsd, openbsd7.9, amd64]
+
+openbsd-7.9-arm64:
+  extends: .openbsd
+  tags: [openbsd, openbsd7.9, arm64]
+
+openbsd-8.0-amd64:
+  extends: .openbsd
+  tags: [openbsd, openbsd8.0, amd64]
+
+openbsd-8.0-arm64:
+  extends: .openbsd
+  tags: [openbsd, openbsd8.0, arm64]
+
+# Only a package that passed its smoke test is published, and only from a
+# protected branch or tag: AWS refuses the role to any other ref. Runs on a
+# Linux VM, which starts in seconds and is billed by the second.
+# FLEET_PUBLISH_ROLE_ARN and FLEET_PACKAGE_BUCKET are CI/CD variables of this
+# project, from the fleet stack's outputs.
+.publish:
+  tags: [ubuntu, amd64]
+  rules:
+    - if: $CI_COMMIT_REF_PROTECTED == "true"
+  id_tokens:
+    AWS_ID_TOKEN:
+      aud: https://gitlab.com
+  variables:
+    AWS_ROLE_ARN: $FLEET_PUBLISH_ROLE_ARN
+    AWS_WEB_IDENTITY_TOKEN_FILE: $CI_BUILDS_DIR/aws-id-token
+    AWS_ROLE_SESSION_NAME: gitlab-$CI_JOB_ID
+    # The region of the fleet's package bucket.
+    AWS_DEFAULT_REGION: eu-central-1
+  script:
+    - printf '%s' "$AWS_ID_TOKEN" > "$AWS_WEB_IDENTITY_TOKEN_FILE"
+    - ls -l juicefs-*.tgz
+    - aws s3 cp juicefs-*.tgz "s3://${FLEET_PACKAGE_BUCKET}/${CI_PROJECT_PATH}/openbsd/${RELEASE}/${ARCH}/"
+
+publish-7.9-amd64:
+  extends: .publish
+  needs: [openbsd-7.9-amd64]
+  variables: {RELEASE: "7.9", ARCH: amd64}
+
+publish-7.9-arm64:
+  extends: .publish
+  needs: [openbsd-7.9-arm64]
+  variables: {RELEASE: "7.9", ARCH: arm64}
+
+publish-8.0-amd64:
+  extends: .publish
+  needs: [openbsd-8.0-amd64]
+  variables: {RELEASE: "8.0", ARCH: amd64}
+
+publish-8.0-arm64:
+  extends: .publish
+  needs: [openbsd-8.0-arm64]
+  variables: {RELEASE: "8.0", ARCH: arm64}
